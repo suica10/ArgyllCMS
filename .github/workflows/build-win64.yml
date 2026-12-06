@@ -1,0 +1,201 @@
+name: Build ArgyllCMS Windows x64 (Jam)
+
+on:
+  push:
+    branches:
+      - fix/spyder2024-cinfo-overflow
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-win64:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 Developer Command Prompt
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Download and build Argyll pre-patched Jam (ajam-2.5.2-1.3.4)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ajamDir = Join-Path $env:RUNNER_TEMP "ajam"
+          New-Item -ItemType Directory -Force -Path $ajamDir | Out-Null
+          $zipPath = Join-Path $env:RUNNER_TEMP "ajam-2.5.2-1.3.4.zip"
+          Invoke-WebRequest -Uri "https://www.argyllcms.com/ajam-2.5.2-1.3.4.zip" -OutFile $zipPath -UseBasicParsing
+          Expand-Archive -Force -Path $zipPath -DestinationPath $ajamDir
+
+          Push-Location $ajamDir
+          $sources = @(
+            "builtins.c", "command.c", "compile.c", "execunix.c", "execvms.c",
+            "expand.c", "filent.c", "fileos2.c", "fileunix.c", "filevms.c",
+            "glob.c", "hash.c", "headers.c", "jam.c", "jambase.c", "jamgram.c",
+            "lists.c", "make.c", "make1.c", "newstr.c", "option.c", "parse.c",
+            "pathunix.c", "pathvms.c", "regexp.c", "rules.c", "scan.c",
+            "search.c", "timestamp.c", "variable.c"
+          )
+          & cl /nologo /Fejam.exe /favor:blend /MT -D_M_AMD64 -DNT -D_CRT_SECURE_NO_DEPRECATE /wd4996 @sources oldnames.lib kernel32.lib libcmt.lib
+          if ($LASTEXITCODE -ne 0) { throw "Failed to build jam.exe" }
+          Pop-Location
+
+          Add-Content -Path $env:GITHUB_PATH -Value $ajamDir
+          & (Join-Path $ajamDir "jam.exe") -v
+
+      - name: Build and install ArgyllCMS with Jam
+        shell: cmd
+        run: |
+          echo VisualStudioVersion=%VisualStudioVersion%
+          echo VSCMD_ARG_TGT_ARCH=%VSCMD_ARG_TGT_ARCH%
+          echo VCINSTALLDIR=%VCINSTALLDIR%
+          jam -q -fJambase -j1 -sBUILTIN_TIFF=true -sBUILTIN_JPEG=true -sBUILTIN_PNG=true -sBUILTIN_Z=true -sBUILTIN_SSL=true install
+
+      - name: Verify targen.exe version and architecture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $targen = ".\bin\targen.exe"
+          if (!(Test-Path $targen)) { throw "bin\targen.exe not found!" }
+
+          # Check PE Machine header (0x8664 = AMD64)
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $targen))
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          Write-Host ("PE Machine: 0x{0:X4}" -f $machine)
+          if ($machine -ne 0x8664) { throw "Expected x64 PE (0x8664), got 0x$($machine.ToString('X4'))" }
+
+          # Check targen.exe version output (Argyll prints usage/version to stderr and exits non-zero)
+          $prevEAP = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          $out = & $targen -? 2>&1 | Out-String
+          $ErrorActionPreference = $prevEAP
+          Write-Host "--- targen.exe -? (first 5 lines) ---"
+          ($out -split "`r?`n" | Select-Object -First 5) | ForEach-Object { Write-Host $_ }
+          if ($out -notmatch "Version 3\.5\.0") {
+            throw "targen.exe output did not contain 'Version 3.5.0'"
+          }
+          Write-Host "Verified: targen.exe reports Version 3.5.0 (x64)"
+
+      - name: Compare built bin/*.exe against official Argyll_V3.5.0_win64_exe.zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $officialZip = Join-Path $env:RUNNER_TEMP "Argyll_V3.5.0_win64_exe.zip"
+          Invoke-WebRequest -Uri "https://www.argyllcms.com/Argyll_V3.5.0_win64_exe.zip" -OutFile $officialZip -UseBasicParsing
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($officialZip)
+          $officialExes = $zip.Entries |
+            Where-Object { $_.FullName -match '^Argyll_V3\.5\.0/bin/[^/]+\.exe$' } |
+            ForEach-Object { [System.IO.Path]::GetFileName($_.FullName) } |
+            Sort-Object
+          $zip.Dispose()
+
+          $builtExes = Get-ChildItem -Path ".\bin" -Filter "*.exe" |
+            Select-Object -ExpandProperty Name |
+            Sort-Object
+
+          Write-Host "Official bin/*.exe count: $($officialExes.Count)"
+          Write-Host "Built    bin/*.exe count: $($builtExes.Count)"
+
+          $missing = $officialExes | Where-Object { $_ -notin $builtExes }
+          $extra   = $builtExes | Where-Object { $_ -notin $officialExes }
+
+          if ($missing.Count -gt 0) {
+            Write-Host "MISSING exes:" -ForegroundColor Red
+            $missing | ForEach-Object { Write-Host "  - $_" }
+          }
+          if ($extra.Count -gt 0) {
+            Write-Host "EXTRA exes:" -ForegroundColor Yellow
+            $extra | ForEach-Object { Write-Host "  + $_" }
+          }
+          if ($missing.Count -gt 0 -or $extra.Count -gt 0) {
+            throw "Built bin/*.exe list does not match official Argyll_V3.5.0_win64_exe.zip"
+          }
+          Write-Host "Exact match! All $($builtExes.Count) executables match official Argyll_V3.5.0_win64_exe.zip."
+
+      - name: Package official-layout-compatible Windows x64 zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $distRoot = Join-Path $env:RUNNER_TEMP "dist"
+          $topDir = Join-Path $distRoot "Argyll_V3.5.0"
+          if (Test-Path $distRoot) { Remove-Item -Recurse -Force $distRoot }
+          New-Item -ItemType Directory -Force -Path $topDir, "$topDir\bin", "$topDir\ref", "$topDir\doc", "$topDir\usb" | Out-Null
+
+          # Top-level files from binfiles + PATCH-NOTES.txt
+          foreach ($f in (Get-Content "binfiles" | Where-Object { $_.Trim() -ne "" })) {
+            Copy-Item -Path $f.Trim() -Destination $topDir
+          }
+          Copy-Item -Path "PATCH-NOTES.txt" -Destination $topDir
+
+          # bin/*
+          Copy-Item -Path "bin\*" -Destination "$topDir\bin" -Recurse
+
+          # ref/*
+          Copy-Item -Path "ref\*" -Destination "$topDir\ref" -Recurse
+
+          # doc/* (from doc/afiles, excluding afiles itself)
+          foreach ($f in (Get-Content "doc\afiles" | Where-Object { $_.Trim() -ne "" -and $_.Trim() -ne "afiles" })) {
+            $src = Join-Path "doc" $f.Trim()
+            if (Test-Path $src) {
+              $destDir = Split-Path (Join-Path "$topDir\doc" $f.Trim()) -Parent
+              New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+              Copy-Item -Path $src -Destination $destDir
+            }
+          }
+
+          # usb/* (from usb/binfiles.msw where present)
+          foreach ($f in (Get-Content "usb\binfiles.msw" | Where-Object { $_.Trim() -ne "" })) {
+            $src = Join-Path "usb" $f.Trim()
+            if (Test-Path $src) {
+              $destPath = Join-Path "$topDir\usb" $f.Trim()
+              New-Item -ItemType Directory -Force -Path (Split-Path $destPath -Parent) | Out-Null
+              Copy-Item -Path $src -Destination $destPath
+            } else {
+              Write-Host "Note: optional usb file not present in source tree: $src"
+            }
+          }
+
+          $tagOrSha = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "patched-$($env:GITHUB_SHA.Substring(0,7))" }
+          $zipName = "Argyll_V3.5.0_win64_exe-$tagOrSha.zip"
+          $outDir = Join-Path $PWD "dist"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $zipPath = Join-Path $outDir $zipName
+
+          Compress-Archive -Path $topDir -DestinationPath $zipPath -CompressionLevel Optimal
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zipName" | Out-File -Encoding ascii -FilePath (Join-Path $outDir "SHA256SUMS.txt")
+          Copy-Item -Path "PATCH-NOTES.txt" -Destination $outDir
+
+          Write-Host "Created package: $zipPath"
+          Write-Host "SHA256: $hash"
+
+      - name: Upload Actions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Argyll_V3.5.0_win64_exe-patched
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+            dist/PATCH-NOTES.txt
+          retention-days: 90
+
+      - name: Create GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "ArgyllCMS V3.5.0 (Patched: Spyder 2024 cinfo overflow fix) - ${{ github.ref_name }}"
+          body_path: dist/PATCH-NOTES.txt
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+            dist/PATCH-NOTES.txt
