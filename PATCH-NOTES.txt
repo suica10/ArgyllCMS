@@ -1,31 +1,44 @@
-ArgyllCMS V3.5.0 Patched Build (Spyder 2024 cinfo overflow fix)
-===============================================================
+ArgyllCMS V3.5.1 Patched Build (Upstream 3.5.0 + Spyder 2024 cinfo overflow fix)
+=================================================================================
 
 NOTICE:
-This is an UNOFFICIAL patched build of ArgyllCMS V3.5.0.
-Executable version strings (e.g., `targen.exe`) intentionally remain `3.5.0`
-without version spoofing.
+This is an UNOFFICIAL patched build from the fork `suica10/ArgyllCMS`:
+  Upstream 3.5.0 + Spyder 2024 cinfo overflow fix
+
+Version Number Policy:
+- This build identifies itself as ArgyllCMS Version `3.5.1` (`0x03051`)
+  rather than `3.5.0`.
+- This is NOT an upstream official ArgyllCMS 3.5.1 release; it is the version
+  number of this fork's patched build (`suica10/ArgyllCMS`).
+- Reason: DisplayCAL (NoBeggingCal) gates Spyder 2024 OLED / Mini-LED modes
+  solely on `Argyll > 3.5.0` (`worker.py: check_spyder2024_measurement_mode`).
+  Reporting `3.5.1` allows DisplayCAL to unlock those modes through its
+  normal version check without modifying DisplayCAL.
 
 Base:
 - Upstream release : ArgyllCMS V3.5.0 official source (argyllcms.com)
 - Repository       : https://github.com/suica10/ArgyllCMS
 - Base commit / tag: 03df853 / v3.5.0-upstream
 
-Fix Summary:
-- File: spectro/spydX2.h (line 137)
-- Change: `SpX2calinfo cinfo[SPYDX2_NOCALIBS];` (5 elements)
-       -> `SpX2calinfo cinfo[SPYD2024_NOCALIBS];` (7 elements)
-- Root Cause:
-  Datacolor Spyder 2024 defines 7 native display calibration types (ix = 0..6,
-  where 5 = OLED and 6 = Mini-LED), whereas `_spydX2.cinfo` was sized for
-  Spyder X2's 5 types (`SPYDX2_NOCALIBS = 5`). Selecting OLED or Mini-LED
-  caused out-of-bounds writes/reads on `cinfo[ix]`, corrupting measurement
-  setup parameters (causing checksum errors in OLED mode) and writing past
-  the end of the driver object (in Mini-LED mode).
+Changes:
+1. Spyder 2024 cinfo array overflow fix:
+   - File: spectro/spydX2.h (line 137)
+   - Change: `SpX2calinfo cinfo[SPYDX2_NOCALIBS];` (5 elements)
+          -> `SpX2calinfo cinfo[SPYD2024_NOCALIBS];` (7 elements)
+   - Root Cause:
+     Datacolor Spyder 2024 defines 7 native display calibration types (ix = 0..6,
+     where 5 = OLED and 6 = Mini-LED), whereas `_spydX2.cinfo` was sized for
+     Spyder X2's 5 types (`SPYDX2_NOCALIBS = 5`). Selecting OLED or Mini-LED
+     caused out-of-bounds writes/reads on `cinfo[ix]`, corrupting measurement
+     setup parameters (causing checksum errors in OLED mode) and writing past
+     the end of the driver object (in Mini-LED mode).
+2. Fork patched build version bump (3.5.0 -> 3.5.1):
+   - File: h/aconfig.h (lines 27-28)
+   - Change: `ARGYLL_VERSION` `0x03050` -> `0x03051`
+             `ARGYLL_VERSION_STR` `"3.5.0"` -> `"3.5.1"`
 
 Notes:
-- Because `sizeof(spydX2)` changes with the expanded `cinfo` array, any
-  existing black-calibration cache file (`.spydX2_<serno>.cal`) saved by
-  unpatched ArgyllCMS V3.5.0 will be ignored on first run due to structure
-  size verification and recreated cleanly.
+- Because `ARGYLL_VERSION` and `sizeof(spydX2)` change, any existing black
+  calibration cache file (`.spydX2_<serno>.cal`) saved by unpatched ArgyllCMS
+  V3.5.0 will be ignored on first run and recreated cleanly.
 - Spyder X2 uses only indices 0..4 and is unaffected by the larger array.
